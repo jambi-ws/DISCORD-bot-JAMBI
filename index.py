@@ -9,7 +9,7 @@ import datetime
 import traceback
 
 # ---------- 버전 정보 ----------
-BOT_VERSION = "1.7.0"
+BOT_VERSION = "1.8.0"
 
 # ---------- 기본 설정 ----------
 dotenv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -216,6 +216,36 @@ async def 만두_지급_error(ctx, error):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
     elif isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
         await ctx.send("사용법: `!만두 지급 @사용자 개수` (예: `!만두 지급 @홍길동 50`)")
+
+# ---------- 만두 전체후원 (/ 명령어, 관리자 전용) ----------
+@bot.tree.command(name="만두전체후원", description="[관리자] 서버의 모든 멤버에게 만두를 지급합니다")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(개수="모든 멤버에게 각각 지급할 만두 수")
+async def 만두전체후원(interaction: discord.Interaction, 개수: app_commands.Range[int, 1, 1000000000]):
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("이 명령어는 관리자만 사용할 수 있습니다.", ephemeral=True)
+        return
+
+    targets = [m for m in interaction.guild.members if not m.bot]
+    if not targets:
+        await interaction.response.send_message("지급할 멤버가 없습니다.", ephemeral=True)
+        return
+
+    for m in targets:
+        cur.execute("INSERT OR IGNORE INTO points (user_id, points) VALUES (?, 0)", (m.id,))
+        cur.execute("UPDATE points SET points = points + ? WHERE user_id=?", (개수, m.id))
+    conn.commit()
+
+    embed = discord.Embed(
+        title="🎉 만두 전체후원!",
+        description=f"{interaction.user.mention}님이 서버의 모든 멤버에게 만두를 나눠줬습니다!",
+        color=discord.Color.gold()
+    )
+    embed.add_field(name="1인당 지급", value=f"{개수:,}개", inline=True)
+    embed.add_field(name="받은 인원", value=f"{len(targets)}명", inline=True)
+    embed.add_field(name="총 지급량", value=f"{개수 * len(targets):,}개", inline=True)
+    await interaction.response.send_message(embed=embed)
 
 # ================= 만두 후원 =================
 @bot.tree.command(name="후원", description=f"멤버에게 메시지와 함께 만두를 후원합니다 (최소 {DONATION_MIN_AMOUNT:,}개)")
