@@ -1,5 +1,6 @@
 import discord
 from discord.ext import commands, tasks
+from discord import app_commands
 from dotenv import load_dotenv
 import os
 import sqlite3
@@ -8,7 +9,7 @@ import datetime
 import traceback
 
 # ---------- 버전 정보 ----------
-BOT_VERSION = "1.5.0"
+BOT_VERSION = "1.7.0"
 
 # ---------- 기본 설정 ----------
 dotenv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -72,6 +73,14 @@ cur.execute("""CREATE TABLE IF NOT EXISTS temp_changes (
     original_nick TEXT,
     had_nick INTEGER,
     expires_at INTEGER)""")
+
+# temp_changes 테이블 마이그레이션 (닉네임 고정용 컬럼 추가)
+cur.execute("PRAGMA table_info(temp_changes)")
+temp_columns = [row[1] for row in cur.fetchall()]
+if "forced_nick" not in temp_columns:
+    cur.execute("ALTER TABLE temp_changes ADD COLUMN forced_nick TEXT")
+if "channel_id" not in temp_columns:
+    cur.execute("ALTER TABLE temp_changes ADD COLUMN channel_id INTEGER")
 conn.commit()
 
 DURATION_OPTIONS = [
@@ -80,6 +89,16 @@ DURATION_OPTIONS = [
     ("1분", 60),
     ("3분", 180),
 ]
+
+# ---------- 승부예측 설정 ----------
+MIN_BET_AMOUNT = 2000          # 첫 배팅 최소 금액
+PARTICIPANT_LIST_LIMIT = 15    # 옵션별로 화면에 보여줄 최대 인원
+
+# ---------- 후원 설정 ----------
+DONATION_MIN_AMOUNT = 2000     # 최소 후원 금액
+DONATION_RECEIVE_RATE = 0.9    # 받는 사람이 실제로 받는 비율 (90%)
+DONATION_COOLDOWN = 60         # 후원 후 다음 후원까지 대기 시간(초)
+donation_cooldowns = {}        # {user_id: 마지막 후원 시각}
 
 # ---------- 만두집 상점 설정 ----------
 TEXT_HIGHLIGHT_COST = 100
@@ -161,7 +180,7 @@ async def on_voice_state_update(member, before, after):
 async def 만두확인(interaction: discord.Interaction):
     pts = get_points(interaction.user.id)
     rank, total = get_rank(interaction.user.id)
-    msg = f"🥟 {interaction.user.mention}님의 만두: **{pts}개**\n순위: **{rank}위** / 총 {total}명"
+    msg = f"🥟 {interaction.user.mention}님의 만두: **{pts:,}개**\n순위: **{rank}위** / 총 {total}명"
     await interaction.response.send_message(msg, ephemeral=True)
 
 @bot.tree.command(name="만두전체", description="만두 상위 10명을 확인합니다 (나만 볼 수 있음)")
@@ -175,7 +194,7 @@ async def 만두전체(interaction: discord.Interaction):
     for i, (uid, pts) in enumerate(rows, start=1):
         member = interaction.guild.get_member(uid)
         name = member.display_name if member else f"알 수 없음({uid})"
-        lines.append(f"{i}. {name} - {pts}개")
+        lines.append(f"{i}. {name} - {pts:,}개")
     embed = discord.Embed(title="🥟 만두 상위 10위", description="\n".join(lines), color=discord.Color.gold())
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -189,7 +208,7 @@ async def 만두(ctx):
 async def 만두_지급(ctx, 대상: discord.Member, 개수: int):
     add_points(대상.id, 개수)
     new_total = get_points(대상.id)
-    await ctx.send(f"{대상.mention}님에게 만두 **{개수}개**를 지급했습니다. (현재 보유: {new_total}개) 🥟")
+    await ctx.send(f"{대상.mention}님에게 만두 **{개수:,}개**를 지급했습니다. (현재 보유: {new_total:,}개) 🥟")
 
 @만두_지급.error
 async def 만두_지급_error(ctx, error):
@@ -197,6 +216,70 @@ async def 만두_지급_error(ctx, error):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
     elif isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
         await ctx.send("사용법: `!만두 지급 @사용자 개수` (예: `!만두 지급 @홍길동 50`)")
+
+# ================= 만두 후원 =================
+@bot.tree.command(name="후원", description=f"멤버에게 메시지와 함께 만두를 후원합니다 (최소 {DONATION_MIN_AMOUNT:,}개)")
+@app_commands.guild_only()
+@app_commands.describe(
+    대상="후원할 멤버",
+    개수=f"후원할 만두 수 (최소 {DONATION_MIN_AMOUNT:,}개, 받는 사람은 90%를 받습니다)",
+    메시지="함께 보낼 메시지"
+)
+async def 후원(
+    interaction: discord.Interaction,
+    대상: discord.Member,
+    개수: app_commands.Range[int, DONATION_MIN_AMOUNT, 1000000000],
+    메시지: app_commands.Range[str, 1, 200]
+):
+    sender = interaction.user
+
+    if 대상.bot:
+        await interaction.response.send_message("봇에게는 후원할 수 없습니다.", ephemeral=True)
+        return
+    if 대상.id == sender.id:
+        await interaction.response.send_message("자기 자신에게는 후원할 수 없습니다.", ephemeral=True)
+        return
+
+    now = time.time()
+    remaining = DONATION_COOLDOWN - (now - donation_cooldowns.get(sender.id, 0))
+    if remaining > 0:
+        await interaction.response.send_message(
+            f"연속 후원은 할 수 없습니다. **{int(remaining) + 1}초** 후에 다시 시도해주세요.",
+            ephemeral=True
+        )
+        return
+
+    pts = get_points(sender.id)
+    if pts < 개수:
+        await interaction.response.send_message(
+            f"만두가 부족합니다. (후원하려는 만두: {개수:,}개 / 보유: {pts:,}개)",
+            ephemeral=True
+        )
+        return
+
+    received = int(개수 * DONATION_RECEIVE_RATE)
+    add_points(sender.id, -개수)
+    add_points(대상.id, received)
+    donation_cooldowns[sender.id] = now
+
+    embed = discord.Embed(
+        title="🎁 만두 후원 도착!",
+        description=f"{sender.mention} 님이 {대상.mention} 님에게 후원했습니다!\n\n💬 **{메시지}**",
+        color=discord.Color.orange()
+    )
+    embed.add_field(name="후원한 만두", value=f"{개수:,}개", inline=True)
+    embed.add_field(name="받은 만두 (수수료 10% 제외)", value=f"{received:,}개", inline=True)
+    embed.set_thumbnail(url=sender.display_avatar.url)
+
+    await interaction.response.send_message(
+        content=대상.mention,
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[대상])
+    )
+    await interaction.followup.send(
+        f"✅ 후원 완료! 남은 만두: **{pts - 개수:,}개**",
+        ephemeral=True
+    )
 
 # ================= 만두집 상점 =================
 
@@ -215,10 +298,12 @@ async def apply_revert(change_id):
         return
     change_type, guild_id, target_user_id, original_name, original_icon, original_nick, had_nick = row
 
+    # 복구 전에 기록부터 지워야, 원래 닉네임으로 되돌릴 때 닉네임 감시가 다시 막지 않음
+    cur.execute("DELETE FROM temp_changes WHERE id=?", (change_id,))
+    conn.commit()
+
     guild = bot.get_guild(guild_id)
     if guild is None:
-        cur.execute("DELETE FROM temp_changes WHERE id=?", (change_id,))
-        conn.commit()
         return
 
     try:
@@ -232,8 +317,14 @@ async def apply_revert(change_id):
     except discord.HTTPException as e:
         print(f"[만두집 복구 실패] change_id={change_id}, error={e}")
 
-    cur.execute("DELETE FROM temp_changes WHERE id=?", (change_id,))
-    conn.commit()
+def get_active_nick_lock(guild_id, user_id):
+    cur.execute(
+        "SELECT id, forced_nick, channel_id FROM temp_changes "
+        "WHERE change_type='nickname' AND guild_id=? AND target_user_id=? AND expires_at>? "
+        "ORDER BY id DESC LIMIT 1",
+        (guild_id, user_id, int(time.time()))
+    )
+    return cur.fetchone()
 
 def restore_pending_temp_changes():
     cur.execute("SELECT id, expires_at FROM temp_changes")
@@ -268,7 +359,7 @@ class ShopMainView(discord.ui.View):
     async def highlight_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         pts = get_points(interaction.user.id)
         if pts < TEXT_HIGHLIGHT_COST:
-            await interaction.response.send_message(f"만두가 부족합니다. (필요: {TEXT_HIGHLIGHT_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (필요: {TEXT_HIGHLIGHT_COST}개 / 보유: {pts:,}개)", ephemeral=True)
             return
         await interaction.response.send_modal(HighlightModal())
         await self.close_menu()
@@ -277,7 +368,7 @@ class ShopMainView(discord.ui.View):
     async def server_decor_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         pts = get_points(interaction.user.id)
         if pts < SERVER_DECOR_COST:
-            await interaction.response.send_message(f"만두가 부족합니다. (필요: {SERVER_DECOR_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (필요: {SERVER_DECOR_COST:,}개 / 보유: {pts:,}개)", ephemeral=True)
             return
         if not interaction.guild.me.guild_permissions.manage_guild:
             await interaction.response.send_message("⚠️ 봇에게 '서버 관리' 권한이 없어서 사용할 수 없습니다. 관리자에게 문의해주세요.", ephemeral=True)
@@ -289,7 +380,7 @@ class ShopMainView(discord.ui.View):
     async def nickname_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         pts = get_points(interaction.user.id)
         if pts < NICKNAME_CHANGE_COST:
-            await interaction.response.send_message(f"만두가 부족합니다. (필요: {NICKNAME_CHANGE_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (필요: {NICKNAME_CHANGE_COST:,}개 / 보유: {pts:,}개)", ephemeral=True)
             return
         if not interaction.guild.me.guild_permissions.manage_nicknames:
             await interaction.response.send_message("⚠️ 봇에게 '닉네임 관리' 권한이 없어서 사용할 수 없습니다. 관리자에게 문의해주세요.", ephemeral=True)
@@ -306,12 +397,12 @@ async def 만두집(interaction: discord.Interaction):
     pts = get_points(interaction.user.id)
     embed = discord.Embed(
         title="🥟 만두집 상점",
-        description=f"현재 보유 만두: **{pts}개**\n\n아래 버튼을 눌러 만두를 사용해보세요! (2분간 미사용 시 자동 종료)",
+        description=f"현재 보유 만두: **{pts:,}개**\n\n아래 버튼을 눌러 만두를 사용해보세요! (2분간 미사용 시 자동 종료)",
         color=discord.Color.orange()
     )
     embed.add_field(name="✨ 텍스트 강조", value=f"{TEXT_HIGHLIGHT_COST}개 · 원하는 문구를 화려하게 강조해서 채팅에 게시", inline=False)
-    embed.add_field(name="🖼️ 서버 프로필 꾸미기", value=f"{SERVER_DECOR_COST}개 · 24시간 동안 서버 이름/아이콘 변경 (이후 자동 복구)", inline=False)
-    embed.add_field(name="🏷️ 타인 닉네임 1일 교체권", value=f"{NICKNAME_CHANGE_COST}개 · 상대 닉네임을 24시간 동안 변경 (이후 자동 복구)", inline=False)
+    embed.add_field(name="🖼️ 서버 프로필 꾸미기", value=f"{SERVER_DECOR_COST:,}개 · 24시간 동안 서버 이름/아이콘 변경 (이후 자동 복구)", inline=False)
+    embed.add_field(name="🏷️ 타인 닉네임 1일 교체권", value=f"{NICKNAME_CHANGE_COST:,}개 · 상대 닉네임을 24시간 동안 변경 (이후 자동 복구)", inline=False)
 
     view = ShopMainView()
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -329,7 +420,7 @@ class HighlightModal(discord.ui.Modal, title="✨ 텍스트 강조"):
     async def on_submit(self, interaction: discord.Interaction):
         pts = get_points(interaction.user.id)
         if pts < TEXT_HIGHLIGHT_COST:
-            await interaction.response.send_message(f"만두가 부족합니다. (필요: {TEXT_HIGHLIGHT_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (필요: {TEXT_HIGHLIGHT_COST}개 / 보유: {pts:,}개)", ephemeral=True)
             return
 
         add_points(interaction.user.id, -TEXT_HIGHLIGHT_COST)
@@ -355,7 +446,7 @@ class ServerDecorModal(discord.ui.Modal, title="🖼️ 서버 프로필 꾸미�
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.send_message(
-            f"좋습니다! 이제 **이 채널에 아이콘으로 쓸 이미지 파일을 첨부**해서 아무 메시지나 보내주세요. (2분 이내, 이미지 하나만)",
+            "좋습니다! 이제 **이 채널에 아이콘으로 쓸 이미지 파일을 첨부**해서 아무 메시지나 보내주세요. (2분 이내, 이미지 하나만)",
             ephemeral=True
         )
 
@@ -375,7 +466,7 @@ class ServerDecorModal(discord.ui.Modal, title="🖼️ 서버 프로필 꾸미�
 
         pts = get_points(interaction.user.id)
         if pts < SERVER_DECOR_COST:
-            await interaction.followup.send(f"만두가 부족합니다. (필요: {SERVER_DECOR_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.followup.send(f"만두가 부족합니다. (필요: {SERVER_DECOR_COST:,}개 / 보유: {pts:,}개)", ephemeral=True)
             return
 
         guild = interaction.guild
@@ -410,10 +501,10 @@ class ServerDecorModal(discord.ui.Modal, title="🖼️ 서버 프로필 꾸미�
             pass
 
         await interaction.followup.send(
-            f"✅ 서버 프로필이 변경되었습니다! 24시간 후 자동으로 원래대로 복구됩니다.",
+            "✅ 서버 프로필이 변경되었습니다! 24시간 후 자동으로 원래대로 복구됩니다.",
             ephemeral=True
         )
-        await interaction.channel.send(f"🖼️ {interaction.user.mention}님이 만두 {SERVER_DECOR_COST}개로 서버 프로필을 하루 동안 꾸몄습니다!")
+        await interaction.channel.send(f"🖼️ {interaction.user.mention}님이 만두 {SERVER_DECOR_COST:,}개로 서버 프로필을 하루 동안 꾸몄습니다!")
 
 # ---------- 3. 타인 닉네임 1일 교체권 (유저 선택 드롭다운 방식) ----------
 class NicknameTargetSelectView(discord.ui.View):
@@ -451,6 +542,10 @@ class NicknameTargetSelectView(discord.ui.View):
             await interaction.response.send_message("봇보다 역할이 높거나 같은 사용자의 닉네임은 변경할 수 없습니다.", ephemeral=True)
             return
 
+        if get_active_nick_lock(interaction.guild.id, member.id):
+            await interaction.response.send_message("이 사용자는 이미 닉네임 교체권이 적용 중입니다. 기간이 끝난 뒤 다시 시도해주세요.", ephemeral=True)
+            return
+
         await interaction.response.send_modal(NicknameChangeModal(member))
 
         for item in self.children:
@@ -476,15 +571,20 @@ class NicknameChangeModal(discord.ui.Modal, title="🏷️ 새 닉네임 입력"
     async def on_submit(self, interaction: discord.Interaction):
         pts = get_points(interaction.user.id)
         if pts < NICKNAME_CHANGE_COST:
-            await interaction.response.send_message(f"만두가 부족합니다. (필요: {NICKNAME_CHANGE_COST}개 / 보유: {pts}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (필요: {NICKNAME_CHANGE_COST:,}개 / 보유: {pts:,}개)", ephemeral=True)
             return
 
         target = self.target_member
+        if get_active_nick_lock(interaction.guild.id, target.id):
+            await interaction.response.send_message("이 사용자는 이미 닉네임 교체권이 적용 중입니다. 만두는 차감되지 않았습니다.", ephemeral=True)
+            return
+
         original_nick = target.nick
         had_nick = 1 if original_nick is not None else 0
+        forced_nick = self.new_nick_input.value
 
         try:
-            await target.edit(nick=self.new_nick_input.value, reason=f"{interaction.user}님이 만두집 - 닉네임 교체권 사용")
+            await target.edit(nick=forced_nick, reason=f"{interaction.user}님이 만두집 - 닉네임 교체권 사용")
         except discord.HTTPException as e:
             await interaction.response.send_message(f"⚠️ 닉네임 변경에 실패했습니다: {e}", ephemeral=True)
             return
@@ -493,8 +593,8 @@ class NicknameChangeModal(discord.ui.Modal, title="🏷️ 새 닉네임 입력"
         expires_at = int(time.time()) + TEMP_CHANGE_DURATION
 
         cur.execute(
-            "INSERT INTO temp_changes (change_type, guild_id, target_user_id, original_nick, had_nick, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-            ("nickname", interaction.guild.id, target.id, original_nick, had_nick, expires_at)
+            "INSERT INTO temp_changes (change_type, guild_id, target_user_id, original_nick, had_nick, expires_at, forced_nick, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("nickname", interaction.guild.id, target.id, original_nick, had_nick, expires_at, forced_nick, interaction.channel_id)
         )
         conn.commit()
         change_id = cur.lastrowid
@@ -504,32 +604,89 @@ class NicknameChangeModal(discord.ui.Modal, title="🏷️ 새 닉네임 입력"
             f"✅ {target.mention}님의 닉네임을 **'{self.new_nick_input.value}'**(으)로 변경했습니다! 24시간 후 자동으로 원래대로 복구됩니다.",
             ephemeral=True
         )
-        await interaction.channel.send(f"🏷️ {interaction.user.mention}님이 만두 {NICKNAME_CHANGE_COST}개로 {target.mention}님의 닉네임을 하루 동안 바꿨습니다!")
+        await interaction.channel.send(f"🏷️ {interaction.user.mention}님이 만두 {NICKNAME_CHANGE_COST:,}개로 {target.mention}님의 닉네임을 하루 동안 바꿨습니다!")
+
+# ---------- 닉네임 교체권 감시 (당사자가 바꾸면 즉시 되돌림) ----------
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.nick == after.nick or after.bot:
+        return
+
+    lock = get_active_nick_lock(after.guild.id, after.id)
+    if not lock:
+        return
+    _, forced_nick, channel_id = lock
+    if not forced_nick or after.nick == forced_nick:
+        return
+
+    try:
+        await after.edit(nick=forced_nick, reason="만두집: 닉네임 교체권 적용 중 - 변경 차단")
+    except discord.HTTPException as e:
+        print(f"[닉네임 고정 실패] user={after.id}, error={e}")
+        return
+
+    channel = bot.get_channel(channel_id) if channel_id else None
+    if channel:
+        try:
+            await channel.send(f"🚫 {after.mention}님, 닉네임 교체권이 적용 중이라 닉네임을 바꿀 수 없어요! **'{forced_nick}'**(으)로 되돌렸습니다.")
+        except discord.HTTPException:
+            pass
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    if member.bot:
+        return
+    lock = get_active_nick_lock(member.guild.id, member.id)
+    if lock and lock[1]:
+        try:
+            await member.edit(nick=lock[1], reason="만두집: 닉네임 교체권 적용 중 - 재입장 시 재적용")
+        except discord.HTTPException:
+            pass
 
 # ================= 승부예측 시스템 =================
-async def get_bet_stats(bet_id):
-    cur.execute("SELECT choice, COUNT(*), SUM(amount) FROM wagers WHERE bet_id=? GROUP BY choice", (bet_id,))
-    stats = {"a": {"count": 0, "total": 0}, "b": {"count": 0, "total": 0}}
-    for choice, count, total in cur.fetchall():
-        stats[choice] = {"count": count, "total": total or 0}
-    return stats
+def get_bet_participants(bet_id, guild):
+    cur.execute("SELECT user_id, choice, amount FROM wagers WHERE bet_id=? ORDER BY amount DESC", (bet_id,))
+    result = {"a": [], "b": []}
+    for uid, choice, amount in cur.fetchall():
+        member = guild.get_member(uid) if guild else None
+        name = member.display_name if member else "알 수 없음"
+        if choice in result:
+            result[choice].append((name, amount))
+    return result
 
-def build_bet_embed(title, option_a, option_b, stats, status, created_at, duration_seconds):
-    embed = discord.Embed(title=f"🔮 승부예측: {title}", color=discord.Color.blurple())
+def format_participants(entries):
+    if not entries:
+        return "아직 참여자가 없습니다"
+    lines = [f"• {name} — {amount:,}개" for name, amount in entries[:PARTICIPANT_LIST_LIMIT]]
+    if len(entries) > PARTICIPANT_LIST_LIMIT:
+        lines.append(f"…외 {len(entries) - PARTICIPANT_LIST_LIMIT}명")
+    return "\n".join(lines)[:1024]
+
+def build_bet_embed(title, option_a, option_b, participants, status, created_at, duration_seconds):
+    a_list = participants["a"]
+    b_list = participants["b"]
+    a_total = sum(amount for _, amount in a_list)
+    b_total = sum(amount for _, amount in b_list)
+
+    embed = discord.Embed(
+        title=f"🔮 승부예측: {title}",
+        description=f"최소 배팅: **{MIN_BET_AMOUNT:,}개** · 한쪽에 배팅하면 반대쪽은 불가 (같은 쪽 추가 배팅 가능)",
+        color=discord.Color.blurple()
+    )
     embed.add_field(
-        name=f"✅ {option_a}",
-        value=f"{stats['a']['count']}명 참여 / 총 {stats['a']['total']}개",
+        name=f"✅ {option_a} — {len(a_list)}명 / {a_total:,}개",
+        value=format_participants(a_list),
         inline=True
     )
     embed.add_field(
-        name=f"❌ {option_b}",
-        value=f"{stats['b']['count']}명 참여 / 총 {stats['b']['total']}개",
+        name=f"❌ {option_b} — {len(b_list)}명 / {b_total:,}개",
+        value=format_participants(b_list),
         inline=True
     )
     if status == "open":
         remaining = duration_seconds - (int(time.time()) - created_at)
         if remaining > 0:
-            embed.set_footer(text=f"상태: 진행중 (배팅 마감까지 약 {remaining // 60}분 {remaining % 60}초) · 같은 옵션에는 추가 배팅 가능")
+            embed.set_footer(text=f"상태: 진행중 (배팅 마감까지 약 {remaining // 60}분 {remaining % 60}초)")
         else:
             embed.set_footer(text="상태: 배팅 마감됨 · 결과 발표 대기중")
     elif status == "cancelled":
@@ -545,29 +702,37 @@ async def refresh_bet_message(bet_id, view=None):
     if not row:
         return
     title, option_a, option_b, status, channel_id, message_id, created_at, duration_seconds = row
-    stats = await get_bet_stats(bet_id)
-    embed = build_bet_embed(title, option_a, option_b, stats, status, created_at, duration_seconds)
 
     channel = bot.get_channel(channel_id)
-    if channel and message_id:
-        try:
-            msg = await channel.fetch_message(message_id)
-            await msg.edit(embed=embed, view=view)
-        except discord.NotFound:
-            pass
+    if channel is None or not message_id:
+        return
+    participants = get_bet_participants(bet_id, getattr(channel, "guild", None))
+    embed = build_bet_embed(title, option_a, option_b, participants, status, created_at, duration_seconds)
+
+    try:
+        msg = await channel.fetch_message(message_id)
+        await msg.edit(embed=embed, view=view)
+    except discord.NotFound:
+        pass
 
 class BetModal(discord.ui.Modal):
     def __init__(self, bet_id, choice, option_a_label, option_b_label, current_points, extra_mode=False):
         label = option_a_label if choice == "a" else option_b_label
         title_text = f"'{label}'에 추가 배팅하기" if extra_mode else f"'{label}'에 배팅하기"
-        super().__init__(title=title_text)
+        super().__init__(title=title_text[:45])
         self.bet_id = bet_id
         self.choice = choice
         self.option_a_label = option_a_label
         self.option_b_label = option_b_label
+        if extra_mode:
+            input_label = f"추가 배팅할 만두 수 (보유 {current_points:,}개)"
+            placeholder = f"현재 보유: {current_points:,}개 · 숫자만 입력"
+        else:
+            input_label = f"배팅할 만두 수 (최소 {MIN_BET_AMOUNT:,} · 보유 {current_points:,})"
+            placeholder = f"최소 {MIN_BET_AMOUNT:,}개 · 숫자만 입력"
         self.amount_input = discord.ui.TextInput(
-            label=f"배팅할 만두 수 (보유 {current_points}개)",
-            placeholder=f"현재 보유: {current_points}개 · 숫자만 입력",
+            label=input_label[:45],
+            placeholder=placeholder,
             max_length=10
         )
         self.add_item(self.amount_input)
@@ -584,7 +749,7 @@ class BetModal(discord.ui.Modal):
             return
 
         try:
-            amount = int(self.amount_input.value)
+            amount = int(self.amount_input.value.replace(",", ""))
         except ValueError:
             await interaction.response.send_message("숫자만 입력해주세요.", ephemeral=True)
             return
@@ -594,7 +759,7 @@ class BetModal(discord.ui.Modal):
 
         user_points = get_points(interaction.user.id)
         if amount > user_points:
-            await interaction.response.send_message(f"만두가 부족합니다. (보유: {user_points}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두가 부족합니다. (보유: {user_points:,}개)", ephemeral=True)
             return
 
         cur.execute("SELECT choice, amount FROM wagers WHERE bet_id=? AND user_id=?", (self.bet_id, interaction.user.id))
@@ -613,13 +778,16 @@ class BetModal(discord.ui.Modal):
             cur.execute("UPDATE wagers SET amount = amount + ? WHERE bet_id=? AND user_id=?", (amount, self.bet_id, interaction.user.id))
             conn.commit()
             new_total = existing_amount + amount
-            await interaction.response.send_message(f"만두 {amount}개를 추가로 배팅했습니다! (이 승부예측 총 배팅: {new_total}개)", ephemeral=True)
+            await interaction.response.send_message(f"만두 {amount:,}개를 추가로 배팅했습니다! (이 승부예측 총 배팅: {new_total:,}개)", ephemeral=True)
         else:
+            if amount < MIN_BET_AMOUNT:
+                await interaction.response.send_message(f"첫 배팅은 최소 **{MIN_BET_AMOUNT:,}개**부터 가능합니다.", ephemeral=True)
+                return
             add_points(interaction.user.id, -amount)
             cur.execute("INSERT INTO wagers (bet_id, user_id, choice, amount) VALUES (?, ?, ?, ?)",
                         (self.bet_id, interaction.user.id, self.choice, amount))
             conn.commit()
-            await interaction.response.send_message(f"만두 {amount}개를 배팅했습니다!", ephemeral=True)
+            await interaction.response.send_message(f"만두 {amount:,}개를 배팅했습니다!", ephemeral=True)
 
         await refresh_bet_message(self.bet_id, view=BetView(self.bet_id, self.option_a_label, self.option_b_label))
 
@@ -628,30 +796,35 @@ class BetView(discord.ui.View):
         super().__init__(timeout=None)
         self.bet_id = bet_id
 
-        btn_a = discord.ui.Button(label=option_a, style=discord.ButtonStyle.green, custom_id=f"pred_a_{bet_id}")
-        btn_b = discord.ui.Button(label=option_b, style=discord.ButtonStyle.red, custom_id=f"pred_b_{bet_id}")
+        btn_a = discord.ui.Button(label=option_a[:80], style=discord.ButtonStyle.green, custom_id=f"pred_a_{bet_id}")
+        btn_b = discord.ui.Button(label=option_b[:80], style=discord.ButtonStyle.red, custom_id=f"pred_b_{bet_id}")
+
+        async def open_modal(interaction: discord.Interaction, choice: str):
+            current_points = get_points(interaction.user.id)
+            cur.execute("SELECT choice FROM wagers WHERE bet_id=? AND user_id=?", (bet_id, interaction.user.id))
+            existing = cur.fetchone()
+            other = "b" if choice == "a" else "a"
+            other_label = option_b if other == "b" else option_a
+
+            if existing and existing[0] == other:
+                await interaction.response.send_message(f"이미 **'{other_label}'**에 배팅하셨습니다. 반대쪽에는 배팅할 수 없습니다.", ephemeral=True)
+                return
+            if not existing and current_points < MIN_BET_AMOUNT:
+                await interaction.response.send_message(
+                    f"배팅은 최소 **{MIN_BET_AMOUNT:,}개**부터 가능합니다. (보유: {current_points:,}개)",
+                    ephemeral=True
+                )
+                return
+
+            extra_mode = bool(existing and existing[0] == choice)
+            modal = BetModal(bet_id, choice, option_a, option_b, current_points, extra_mode=extra_mode)
+            await interaction.response.send_modal(modal)
 
         async def on_a(interaction: discord.Interaction):
-            current_points = get_points(interaction.user.id)
-            cur.execute("SELECT choice FROM wagers WHERE bet_id=? AND user_id=?", (bet_id, interaction.user.id))
-            existing = cur.fetchone()
-            extra_mode = bool(existing and existing[0] == "a")
-            if existing and existing[0] == "b":
-                await interaction.response.send_message(f"이미 **'{option_b}'**에 배팅하셨습니다. 반대쪽에는 배팅할 수 없습니다.", ephemeral=True)
-                return
-            modal = BetModal(bet_id, "a", option_a, option_b, current_points, extra_mode=extra_mode)
-            await interaction.response.send_modal(modal)
+            await open_modal(interaction, "a")
 
         async def on_b(interaction: discord.Interaction):
-            current_points = get_points(interaction.user.id)
-            cur.execute("SELECT choice FROM wagers WHERE bet_id=? AND user_id=?", (bet_id, interaction.user.id))
-            existing = cur.fetchone()
-            extra_mode = bool(existing and existing[0] == "b")
-            if existing and existing[0] == "a":
-                await interaction.response.send_message(f"이미 **'{option_a}'**에 배팅하셨습니다. 반대쪽에는 배팅할 수 없습니다.", ephemeral=True)
-                return
-            modal = BetModal(bet_id, "b", option_a, option_b, current_points, extra_mode=extra_mode)
-            await interaction.response.send_modal(modal)
+            await open_modal(interaction, "b")
 
         btn_a.callback = on_a
         btn_b.callback = on_b
@@ -666,10 +839,9 @@ async def close_betting_after_delay(bet_id, duration_seconds):
         await refresh_bet_message(bet_id, view=None)
 
 class DurationSelectView(discord.ui.View):
-    def __init__(self, creator_id, channel_id, title, option_a, option_b):
+    def __init__(self, creator_id, title, option_a, option_b):
         super().__init__(timeout=60)
         self.creator_id = creator_id
-        self.channel_id = channel_id
         self.title_text = title
         self.option_a = option_a
         self.option_b = option_b
@@ -684,27 +856,30 @@ class DurationSelectView(discord.ui.View):
 
                 cur.execute("SELECT bet_id FROM bets WHERE status='open'")
                 if cur.fetchone():
-                    await interaction.response.send_message("이미 다른 승부예측이 먼저 시작되었습니다. 이 예측은 생성되지 않습니다.", ephemeral=True)
+                    await interaction.response.edit_message(
+                        content="이미 다른 승부예측이 먼저 시작되었습니다. 이 예측은 생성되지 않습니다.",
+                        view=None
+                    )
                     self.stop()
                     return
 
+                channel = interaction.channel
                 created_at = int(time.time())
                 cur.execute(
                     "INSERT INTO bets (title, option_a, option_b, status, channel_id, created_at, creator_id, duration_seconds) VALUES (?, ?, ?, 'open', ?, ?, ?, ?)",
-                    (self.title_text, self.option_a, self.option_b, self.channel_id, created_at, self.creator_id, seconds)
+                    (self.title_text, self.option_a, self.option_b, channel.id, created_at, self.creator_id, seconds)
                 )
                 conn.commit()
                 bet_id = cur.lastrowid
 
-                stats = {"a": {"count": 0, "total": 0}, "b": {"count": 0, "total": 0}}
-                embed = build_bet_embed(self.title_text, self.option_a, self.option_b, stats, "open", created_at, seconds)
+                empty = {"a": [], "b": []}
+                embed = build_bet_embed(self.title_text, self.option_a, self.option_b, empty, "open", created_at, seconds)
                 bet_view = BetView(bet_id, self.option_a, self.option_b)
 
                 await interaction.response.edit_message(
                     content=f"✅ 제한시간 **{label}**으로 승부예측이 생성되었습니다!",
-                    embed=None, view=None
+                    view=None
                 )
-                channel = bot.get_channel(self.channel_id)
                 msg = await channel.send(embed=embed, view=bet_view)
                 cur.execute("UPDATE bets SET message_id=? WHERE bet_id=?", (msg.id, bet_id))
                 conn.commit()
@@ -715,15 +890,59 @@ class DurationSelectView(discord.ui.View):
             btn.callback = callback
             self.add_item(btn)
 
+# ---------- 승부예측 생성 (/ 슬래시 명령어) ----------
+승부예측_slash = app_commands.Group(name="승부예측", description="승부예측 관련 명령어")
+
+@승부예측_slash.command(name="생성", description="새로운 승부예측을 만듭니다 (제한시간은 다음 단계에서 선택)")
+@app_commands.describe(제목="승부예측 제목", 성공옵션="첫 번째 선택지 이름 (예: 성공)", 실패옵션="두 번째 선택지 이름 (예: 실패)")
+async def 승부예측_생성(
+    interaction: discord.Interaction,
+    제목: app_commands.Range[str, 1, 100],
+    성공옵션: app_commands.Range[str, 1, 80],
+    실패옵션: app_commands.Range[str, 1, 80]
+):
+    try:
+        cur.execute("SELECT bet_id, title FROM bets WHERE status='open'")
+        existing = cur.fetchone()
+        if existing:
+            await interaction.response.send_message(
+                f"이미 진행 중인 승부예측이 있습니다 (제목: {existing[1]}). 먼저 종료해주세요.",
+                ephemeral=True
+            )
+            return
+
+        if 성공옵션 == 실패옵션:
+            await interaction.response.send_message("두 선택지의 이름은 서로 달라야 합니다.", ephemeral=True)
+            return
+
+        view = DurationSelectView(interaction.user.id, 제목, 성공옵션, 실패옵션)
+        await interaction.response.send_message(
+            f"🔮 **{제목}** ('{성공옵션}' vs '{실패옵션}')\n배팅 제한시간을 선택해주세요:",
+            view=view,
+            ephemeral=True
+        )
+    except Exception as e:
+        error_text = traceback.format_exc()
+        print(f"[승부예측 생성 오류]\n{error_text}")
+        if not interaction.response.is_done():
+            await interaction.response.send_message(f"⚠️ 승부예측 생성 중 오류가 발생했습니다:\n```{str(e)}```", ephemeral=True)
+
+bot.tree.add_command(승부예측_slash)
+
+# ---------- 승부예측 종료 / 전체종료 / 상태 (! 명령어) ----------
 @bot.group(invoke_without_command=True)
 async def 승부예측(ctx):
     await ctx.send(
         '사용법:\n'
-        '`!승부예측 생성 "제목" "성공옵션" "실패옵션"` (제한시간은 이후 버튼으로 선택)\n'
+        '`/승부예측 생성` (제목·선택지 입력 후 제한시간 선택)\n'
         '`!승부예측 종료 결과` (생성한 본인만 가능)\n'
         '`!승부예측 전체종료` (관리자 전용, 누가 만들었든 취소 가능)\n'
-        '`!승부예측 상태` (디버깅용: 현재 상태 확인)'
+        '`!승부예측 상태` (현재 상태 확인)'
     )
+
+@승부예측.command(name="생성")
+async def 승부예측_생성_안내(ctx, *, _=None):
+    await ctx.send("승부예측 생성은 이제 `/승부예측 생성`으로 해주세요! 🔮")
 
 @승부예측.command(name="상태")
 async def 승부예측_상태(ctx):
@@ -745,34 +964,6 @@ async def 승부예측_상태(ctx):
         f"- 제한시간: {duration_seconds}초\n"
         f"- 생성 시각(유닉스): {created_at}"
     )
-
-@승부예측.command(name="생성")
-async def 승부예측_생성(ctx, 제목: str, 성공옵션: str, 실패옵션: str):
-    try:
-        cur.execute("SELECT bet_id, title, status FROM bets WHERE status='open'")
-        existing = cur.fetchone()
-        if existing:
-            await ctx.send(f"이미 진행 중인 승부예측이 있습니다 (ID: {existing[0]}, 제목: {existing[1]}). 먼저 종료해주세요.")
-            return
-
-        view = DurationSelectView(ctx.author.id, ctx.channel.id, 제목, 성공옵션, 실패옵션)
-        await ctx.send(
-            f"🔮 **{제목}** ('{성공옵션}' vs '{실패옵션}')\n배팅 제한시간을 선택해주세요 (본인만 선택 가능):",
-            view=view
-        )
-    except Exception as e:
-        error_text = traceback.format_exc()
-        print(f"[승부예측 생성 오류]\n{error_text}")
-        await ctx.send(f"⚠️ 승부예측 생성 중 오류가 발생했습니다:\n```{str(e)}```")
-
-@승부예측_생성.error
-async def 승부예측_생성_error(ctx, error):
-    if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
-        await ctx.send('사용법: `!승부예측 생성 "제목" "성공옵션" "실패옵션"` (띄어쓰기가 있으면 큰따옴표로 감싸주세요)\n예: `!승부예측 생성 테스트 성공 실패`')
-    else:
-        error_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        print(f"[승부예측 생성 명령어 오류]\n{error_text}")
-        await ctx.send(f"⚠️ 오류가 발생했습니다:\n```{str(error)}```")
 
 @승부예측.command(name="종료")
 async def 승부예측_종료(ctx, *, 결과: str):
@@ -817,14 +1008,14 @@ async def 승부예측_종료(ctx, *, 결과: str):
             add_points(uid, payout)
             member = ctx.guild.get_member(uid)
             name = member.display_name if member else str(uid)
-            result_lines.append(f"{name}: +{payout}개 (원금 {amt} + 배당 {share})")
+            result_lines.append(f"{name}: +{payout:,}개 (원금 {amt:,} + 배당 {share:,})")
 
     cur.execute("UPDATE bets SET status=? WHERE bet_id=?", (win_status, bet_id))
     conn.commit()
     await refresh_bet_message(bet_id, view=None)
 
     result_embed = discord.Embed(title=f"🎉 승부예측 종료: {title}", description=f"결과: **{결과}**", color=discord.Color.green())
-    result_embed.add_field(name="배당 내역", value="\n".join(result_lines) if result_lines else "없음", inline=False)
+    result_embed.add_field(name="배당 내역", value=("\n".join(result_lines) if result_lines else "없음")[:1024], inline=False)
     await ctx.send(embed=result_embed)
 
 @승부예측.command(name="전체종료")
@@ -866,7 +1057,7 @@ async def on_ready():
         remaining = duration_seconds - (int(time.time()) - created_at)
         if remaining > 0:
             bot.add_view(BetView(bet_id, option_a, option_b))
-            bot.loop.create_task(close_betting_after_delay(bet_id, duration_seconds))
+            bot.loop.create_task(close_betting_after_delay(bet_id, remaining))
 
     restore_pending_temp_changes()
 
