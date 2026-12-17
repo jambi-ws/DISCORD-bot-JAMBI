@@ -7,14 +7,19 @@ import sqlite3
 import time
 import datetime
 import traceback
+import json
+import re
+import secrets
+import aiohttp
 
 # ---------- 버전 정보 ----------
-BOT_VERSION = "1.8.0"
+BOT_VERSION = "1.9.0"
 
 # ---------- 기본 설정 ----------
 dotenv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
 load_dotenv(dotenv_path)
 TOKEN = os.getenv("DISCORD_TOKEN")
+MC_WEBHOOK_URL = (os.getenv("MC_WEBHOOK_URL") or "").strip()  # 마인크래프트 연동용 비공개 채널 웹후크
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -81,6 +86,21 @@ if "forced_nick" not in temp_columns:
     cur.execute("ALTER TABLE temp_changes ADD COLUMN forced_nick TEXT")
 if "channel_id" not in temp_columns:
     cur.execute("ALTER TABLE temp_changes ADD COLUMN channel_id INTEGER")
+
+# 마인크래프트 연동 (계정 연결 / 후원 주문 기록)
+cur.execute("""CREATE TABLE IF NOT EXISTS mc_links (
+    mc_uuid TEXT PRIMARY KEY,
+    discord_id INTEGER UNIQUE,
+    mc_name TEXT,
+    linked_at INTEGER)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS mc_orders (
+    order_id TEXT PRIMARY KEY,
+    discord_id INTEGER,
+    mc_name TEXT,
+    target_name TEXT,
+    amount INTEGER,
+    status TEXT,
+    created_at INTEGER)""")
 conn.commit()
 
 DURATION_OPTIONS = [
@@ -1074,6 +1094,138 @@ async def 승부예측_전체종료_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("이 명령어는 관리자만 사용할 수 있습니다.")
 
+# ================= 마인크래프트 연동 =================
+# 마크 서버(MandooLink 플러그인)가 비공개 채널에 웹후크 메시지로 요청을 올리면,
+# 봇이 처리한 뒤 그 메시지를 수정해서 결과를 남깁니다.
+MC_LINK_CODE_SECONDS = 300
+MC_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 헷갈리는 I, O, 0, 1 제외
+mc_link_codes = {}      # {코드: (디스코드 유저 ID, 만료 시각)}
+mc_session = None
+
+_mc_match = re.search(r"/webhooks/(\d+)/[\w-]+$", MC_WEBHOOK_URL)
+MC_WEBHOOK_ID = int(_mc_match.group(1)) if _mc_match else None
+
+@bot.tree.command(name="마크연동", description="마인크래프트 계정과 만두를 연동할 코드를 받습니다 (나만 볼 수 있음)")
+async def 마크연동(interaction: discord.Interaction):
+    if MC_WEBHOOK_ID is None:
+        await interaction.response.send_message("아직 마인크래프트 연동이 설정되지 않았습니다. 관리자에게 문의해주세요.", ephemeral=True)
+        return
+    now = time.time()
+    for old, (uid, expires_at) in list(mc_link_codes.items()):
+        if uid == interaction.user.id or expires_at < now:
+            del mc_link_codes[old]
+    code = "".join(secrets.choice(MC_CODE_CHARS) for _ in range(6))
+    mc_link_codes[code] = (interaction.user.id, now + MC_LINK_CODE_SECONDS)
+
+    cur.execute("SELECT mc_name FROM mc_links WHERE discord_id=?", (interaction.user.id,))
+    row = cur.fetchone()
+    current = f"\n현재 연동된 계정: **{row[0]}** (새로 연동하면 바뀝니다)" if row else ""
+    await interaction.response.send_message(
+        f"⛏️ 마인크래프트 서버에서 5분 안에 아래 명령어를 입력해주세요.\n```/만두연동 {code}```"
+        f"⚠️ 이 코드를 쓴 사람이 내 만두를 사용할 수 있으니 **다른 사람에게 알려주지 마세요.**{current}",
+        ephemeral=True
+    )
+
+@bot.tree.command(name="마크연동해제", description="연동된 마인크래프트 계정을 해제합니다 (나만 볼 수 있음)")
+async def 마크연동해제(interaction: discord.Interaction):
+    cur.execute("DELETE FROM mc_links WHERE discord_id=?", (interaction.user.id,))
+    removed = cur.rowcount
+    conn.commit()
+    msg = "✅ 마인크래프트 연동을 해제했습니다." if removed else "연동된 마인크래프트 계정이 없습니다."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+def mc_handle_link(req):
+    entry = mc_link_codes.pop(str(req["code"]), None)
+    if entry is None or entry[1] < time.time():
+        return {"r": "bad_code"}
+    discord_id = entry[0]
+    cur.execute("DELETE FROM mc_links WHERE mc_uuid=? OR discord_id=?", (req["uuid"], discord_id))
+    cur.execute("INSERT INTO mc_links (mc_uuid, discord_id, mc_name, linked_at) VALUES (?, ?, ?, ?)",
+                (req["uuid"], discord_id, req["name"], int(time.time())))
+    conn.commit()
+    return {"r": "ok", "bal": get_points(discord_id)}
+
+def mc_handle_donate(req):
+    order_id, amount = req["id"], req["amount"]
+    if type(amount) is not int or amount <= 0:
+        return {"r": "error"}
+
+    cur.execute("SELECT discord_id FROM mc_links WHERE mc_uuid=?", (req["uuid"],))
+    link = cur.fetchone()
+
+    # 같은 주문이 다시 오면 절대 두 번 차감하지 않음 (취소가 먼저 도착한 주문도 거절)
+    cur.execute("SELECT status FROM mc_orders WHERE order_id=?", (order_id,))
+    if cur.fetchone():
+        return {"r": "duplicate"}
+    if link is None:
+        return {"r": "no_link"}
+
+    discord_id = link[0]
+    balance = get_points(discord_id)
+    if balance < amount:
+        return {"r": "no_money", "bal": balance}
+
+    # 차감과 주문 기록을 한 번에 저장
+    cur.execute("UPDATE points SET points = points - ? WHERE user_id=?", (amount, discord_id))
+    cur.execute("INSERT INTO mc_orders VALUES (?, ?, ?, ?, ?, 'paid', ?)",
+                (order_id, discord_id, req["name"], req["target"], amount, int(time.time())))
+    conn.commit()
+    return {"r": "ok", "bal": balance - amount}
+
+def mc_handle_cancel(req):
+    order_id = req["id"]
+    cur.execute("SELECT discord_id, amount, status FROM mc_orders WHERE order_id=?", (order_id,))
+    row = cur.fetchone()
+    if row is None:
+        # 주문이 늦게 도착하더라도 차감되지 않도록 취소 상태로 먼저 기록
+        cur.execute("INSERT INTO mc_orders (order_id, amount, status, created_at) VALUES (?, 0, 'cancelled', ?)",
+                    (order_id, int(time.time())))
+        conn.commit()
+        return {"r": "cancelled"}
+    discord_id, amount, status = row
+    if status == "paid":
+        cur.execute("UPDATE points SET points = points + ? WHERE user_id=?", (amount, discord_id))
+        cur.execute("UPDATE mc_orders SET status='refunded' WHERE order_id=?", (order_id,))
+        conn.commit()
+        return {"r": "refunded"}
+    return {"r": status}
+
+MC_HANDLERS = {"link": mc_handle_link, "donate": mc_handle_donate, "cancel": mc_handle_cancel}
+MC_RESULT_TEXT = {
+    "ok": "✅ 처리 완료", "bad_code": "❌ 잘못되거나 만료된 코드", "no_link": "❌ 연동되지 않은 계정",
+    "no_money": "❌ 만두 부족", "refunded": "↩️ 환불 완료", "cancelled": "↩️ 취소 완료 (차감 없음)",
+    "duplicate": "❌ 이미 처리된 주문", "error": "⚠️ 처리 오류",
+}
+
+@bot.listen("on_message")
+async def mc_request_listener(message: discord.Message):
+    global mc_session
+    if MC_WEBHOOK_ID is None or message.webhook_id != MC_WEBHOOK_ID:
+        return
+    first_line, _, log_line = message.content.partition("\n")
+    try:
+        req = json.loads(first_line)
+        handler = MC_HANDLERS[req["t"]]
+    except (ValueError, KeyError, TypeError):
+        return
+
+    try:
+        result = handler(req)
+    except Exception:
+        conn.rollback()
+        print(f"[마크 연동 오류]\n{traceback.format_exc()}")
+        result = {"r": "error"}
+
+    content = f"{json.dumps(result)}\n{log_line} — {MC_RESULT_TEXT.get(result['r'], result['r'])}"
+    try:
+        if mc_session is None or mc_session.closed:
+            mc_session = aiohttp.ClientSession()
+        webhook = discord.Webhook.from_url(MC_WEBHOOK_URL, session=mc_session)
+        await webhook.edit_message(message.id, content=content, allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        # 답을 못 남기면 마크 서버가 시간 초과로 판단하고 환불을 요청함
+        print(f"[마크 연동 응답 실패] {e}")
+
 # ---------- 봇 시작 ----------
 @bot.event
 async def on_ready():
@@ -1097,6 +1249,7 @@ async def on_ready():
     except Exception as e:
         print(f"슬래시 명령어 동기화 실패: {e}")
 
+    print("마인크래프트 연동: " + ("켜짐" if MC_WEBHOOK_ID else "꺼짐 (.env의 MC_WEBHOOK_URL 확인)"))
     print(f"{bot.user} 봇이 온라인 상태입니다! (버전 v{BOT_VERSION})")
 
 client = bot
