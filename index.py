@@ -13,7 +13,7 @@ import secrets
 import aiohttp
 
 # ---------- 버전 정보 ----------
-BOT_VERSION = "1.9.0"
+BOT_VERSION = "1.10.0"
 
 # ---------- 기본 설정 ----------
 dotenv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -101,6 +101,16 @@ cur.execute("""CREATE TABLE IF NOT EXISTS mc_orders (
     amount INTEGER,
     status TEXT,
     created_at INTEGER)""")
+cur.execute("PRAGMA table_info(mc_orders)")
+_mc_cols = [row[1] for row in cur.fetchall()]
+if "share" not in _mc_cols:
+    cur.execute("ALTER TABLE mc_orders ADD COLUMN share INTEGER DEFAULT 0")
+if "share_to" not in _mc_cols:
+    cur.execute("ALTER TABLE mc_orders ADD COLUMN share_to TEXT")  # 디스코드 ID 또는 'pending:<마크UUID>'
+# 연동 전인 플레이어가 받은 후원 몫 (연동하면 지급)
+cur.execute("""CREATE TABLE IF NOT EXISTS mc_pending (
+    mc_uuid TEXT PRIMARY KEY,
+    amount INTEGER DEFAULT 0)""")
 conn.commit()
 
 DURATION_OPTIONS = [
@@ -1101,6 +1111,7 @@ MC_LINK_CODE_SECONDS = 300
 MC_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 헷갈리는 I, O, 0, 1 제외
 mc_link_codes = {}      # {코드: (디스코드 유저 ID, 만료 시각)}
 mc_session = None
+MC_SHARE_RATE = 75   # 마크 후원 시 받는 사람이 디스코드 만두로 받는 비율(%) — 수수료 25%
 
 _mc_match = re.search(r"/webhooks/(\d+)/[\w-]+$", MC_WEBHOOK_URL)
 MC_WEBHOOK_ID = int(_mc_match.group(1)) if _mc_match else None
@@ -1142,8 +1153,17 @@ def mc_handle_link(req):
     cur.execute("DELETE FROM mc_links WHERE mc_uuid=? OR discord_id=?", (req["uuid"], discord_id))
     cur.execute("INSERT INTO mc_links (mc_uuid, discord_id, mc_name, linked_at) VALUES (?, ?, ?, ?)",
                 (req["uuid"], discord_id, req["name"], int(time.time())))
+    # 연동 전에 받아 둔 후원 몫 지급
+    cur.execute("SELECT amount FROM mc_pending WHERE mc_uuid=?", (req["uuid"],))
+    row = cur.fetchone()
+    pending = row[0] if row else 0
+    get_points(discord_id)
+    if pending > 0:
+        cur.execute("UPDATE points SET points = points + ? WHERE user_id=?", (pending, discord_id))
+        cur.execute("UPDATE mc_orders SET share_to=? WHERE share_to=?", (str(discord_id), "pending:" + req["uuid"]))
+    cur.execute("DELETE FROM mc_pending WHERE mc_uuid=?", (req["uuid"],))
     conn.commit()
-    return {"r": "ok", "bal": get_points(discord_id)}
+    return {"r": "ok", "bal": get_points(discord_id), "pending": pending}
 
 def mc_handle_donate(req):
     order_id, amount = req["id"], req["amount"]
@@ -1165,16 +1185,36 @@ def mc_handle_donate(req):
     if balance < amount:
         return {"r": "no_money", "bal": balance}
 
-    # 차감과 주문 기록을 한 번에 저장
+    # 받는 사람 몫 (자기 자신에게 후원하면 없음)
+    share, share_to, linked = 0, None, False
+    target_uuid = req.get("target_uuid")
+    if target_uuid and target_uuid != req["uuid"]:
+        cur.execute("SELECT discord_id FROM mc_links WHERE mc_uuid=?", (target_uuid,))
+        trow = cur.fetchone()
+        if trow is None or trow[0] != discord_id:
+            share = amount * MC_SHARE_RATE // 100
+            if trow:
+                share_to, linked = str(trow[0]), True
+                get_points(trow[0])
+            else:
+                share_to = "pending:" + target_uuid
+
+    # 차감, 받는 사람 몫, 주문 기록을 한 번에 저장
     cur.execute("UPDATE points SET points = points - ? WHERE user_id=?", (amount, discord_id))
-    cur.execute("INSERT INTO mc_orders VALUES (?, ?, ?, ?, ?, 'paid', ?)",
-                (order_id, discord_id, req["name"], req["target"], amount, int(time.time())))
+    if share and linked:
+        cur.execute("UPDATE points SET points = points + ? WHERE user_id=?", (share, int(share_to)))
+    elif share:
+        cur.execute("INSERT INTO mc_pending (mc_uuid, amount) VALUES (?, ?) "
+                    "ON CONFLICT(mc_uuid) DO UPDATE SET amount = amount + excluded.amount", (target_uuid, share))
+    cur.execute("INSERT INTO mc_orders (order_id, discord_id, mc_name, target_name, amount, status, created_at, share, share_to) "
+                "VALUES (?, ?, ?, ?, ?, 'paid', ?, ?, ?)",
+                (order_id, discord_id, req["name"], req["target"], amount, int(time.time()), share, share_to))
     conn.commit()
-    return {"r": "ok", "bal": balance - amount}
+    return {"r": "ok", "bal": balance - amount, "share": share, "linked": linked}
 
 def mc_handle_cancel(req):
     order_id = req["id"]
-    cur.execute("SELECT discord_id, amount, status FROM mc_orders WHERE order_id=?", (order_id,))
+    cur.execute("SELECT discord_id, amount, status, share, share_to FROM mc_orders WHERE order_id=?", (order_id,))
     row = cur.fetchone()
     if row is None:
         # 주문이 늦게 도착하더라도 차감되지 않도록 취소 상태로 먼저 기록
@@ -1182,9 +1222,14 @@ def mc_handle_cancel(req):
                     (order_id, int(time.time())))
         conn.commit()
         return {"r": "cancelled"}
-    discord_id, amount, status = row
+    discord_id, amount, status, share, share_to = row
     if status == "paid":
         cur.execute("UPDATE points SET points = points + ? WHERE user_id=?", (amount, discord_id))
+        # 받는 사람에게 준 몫 회수 (이미 써 버렸으면 남은 만큼만)
+        if share and share_to and share_to.startswith("pending:"):
+            cur.execute("UPDATE mc_pending SET amount = MAX(0, amount - ?) WHERE mc_uuid=?", (share, share_to[8:]))
+        elif share and share_to:
+            cur.execute("UPDATE points SET points = MAX(0, points - ?) WHERE user_id=?", (share, int(share_to)))
         cur.execute("UPDATE mc_orders SET status='refunded' WHERE order_id=?", (order_id,))
         conn.commit()
         return {"r": "refunded"}
